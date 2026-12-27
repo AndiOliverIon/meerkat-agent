@@ -50,6 +50,11 @@ func New(stateDir ...string) *Collector {
 // zero CPU rate.
 func (c *Collector) Snapshot() model.Snapshot {
 	snap := c.sampleCore()
+	if snap.CPU == nil { // no counters to compare on this platform
+		if percent, ok := measureCPU(); ok {
+			snap.CPU = metric(percent, 100, "%")
+		}
+	}
 
 	// Discovery touches the Docker socket and filesystem, so
 	// it runs outside the collector lock to keep concurrent reads responsive.
