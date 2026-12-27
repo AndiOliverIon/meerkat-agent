@@ -175,3 +175,6 @@ func readCPUSample() (busy, total uint64, ok bool) {
 	}
 	return total - idle, total, true
 }
+
+// measureCPU is not needed here: readCPUSample has the kernel's counters.
+func measureCPU() (percent float64, ok bool) { return 0, false }

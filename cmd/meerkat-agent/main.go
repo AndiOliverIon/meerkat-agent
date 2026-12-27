@@ -3,6 +3,8 @@
 // Usage:
 //
 //	meerkat-agent once                collect one snapshot and print JSON
+//	meerkat-agent inspect             snapshot plus top programs, failed services, disks, GPU
+//	meerkat-agent folders PATH...     find the biggest folders
 //	meerkat-agent serve [--addr][--dir] serve GET /v1/status over HTTPS
 //	meerkat-agent relay               push snapshots outbound to Meerkat relay
 //	meerkat-agent gen-cert [--dir]    generate the TLS cert/key if absent (install)
@@ -27,10 +29,13 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/AndiOliverIon/meerkat-agent/internal/collect"
 	agentconfig "github.com/AndiOliverIon/meerkat-agent/internal/config"
 	"github.com/AndiOliverIon/meerkat-agent/internal/identity"
+	"github.com/AndiOliverIon/meerkat-agent/internal/inspect"
+	"github.com/AndiOliverIon/meerkat-agent/internal/model"
 	"github.com/AndiOliverIon/meerkat-agent/internal/relay"
 	"github.com/AndiOliverIon/meerkat-agent/internal/server"
 )
@@ -43,12 +48,30 @@ func main() {
 
 	switch os.Args[1] {
 	case "once":
-		snap := collect.New(identity.DefaultDir).Once()
-		out, err := json.MarshalIndent(snap, "", "  ")
-		if err != nil {
-			fatal("once:", err)
+		printJSON("once:", collect.New(identity.DefaultDir).Once())
+
+	case "inspect":
+		// The snapshot stays the contract with the app; the closer look is only printed here.
+		var out struct {
+			Snapshot model.Snapshot  `json:"snapshot"`
+			Details  inspect.Details `json:"details"`
 		}
-		fmt.Println(string(out))
+		out.Details = inspect.Look()
+		out.Snapshot = collect.New(identity.DefaultDir).Once()
+		printJSON("inspect:", out)
+
+	case "folders":
+		search := inspect.Search{}
+		fs := flag.NewFlagSet("folders", flag.ExitOnError)
+		fs.IntVar(&search.Limit, "limit", 8, "how many folders to list")
+		fs.DurationVar(&search.Longest, "longest", 5*time.Minute, "stop looking after this time")
+		fs.Func("closed", "measure this folder, but name nothing inside it (repeatable)", appendTo(&search.Closed))
+		fs.Func("skip", "do not open this folder (repeatable)", appendTo(&search.Skip))
+		_ = fs.Parse(os.Args[2:])
+		if search.Roots = fs.Args(); len(search.Roots) == 0 {
+			fatal("folders: name at least one folder")
+		}
+		printJSON("folders:", search.Folders())
 
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
@@ -373,6 +396,8 @@ func usage() {
 
 usage:
   meerkat-agent once                 collect one snapshot and print JSON
+  meerkat-agent inspect              snapshot plus top programs, failed services, disks and GPU (printed only)
+  meerkat-agent folders [--limit N][--longest TIME][--closed DIR][--skip DIR] DIR... find the biggest folders
   meerkat-agent serve [--addr][--dir] serve GET /v1/status over HTTPS (default :8765)
   meerkat-agent relay [--dir]      push snapshots to Meerkat relay
   meerkat-agent gen-cert [--dir]     generate the TLS cert/key if absent (install hook)
@@ -387,4 +412,19 @@ usage:
   meerkat-agent config relay remove [--dir]
   meerkat-agent config remove-mssql [--dir] <container>
   meerkat-agent version              print version`)
+}
+
+func printJSON(command string, value any) {
+	out, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		fatal(command, err)
+	}
+	fmt.Println(string(out))
+}
+
+func appendTo(list *[]string) func(string) error {
+	return func(value string) error {
+		*list = append(*list, value)
+		return nil
+	}
 }

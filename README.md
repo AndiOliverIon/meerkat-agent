@@ -97,6 +97,10 @@ sudo apt upgrade
 
 ```sh
 meerkat-agent once                      collect one snapshot and print JSON
+meerkat-agent inspect                   snapshot plus top programs, failed services,
+                                        disks and GPU; printed only, never served
+meerkat-agent folders [--limit N] [--longest TIME] [--closed DIR] [--skip DIR] DIR...
+                                        find the biggest folders
 meerkat-agent serve [--addr][--dir]     serve HTTPS API, default :8765
 meerkat-agent relay [--dir] [--backend-url URL --server-id ID]
                                         push snapshots to Meerkat relay
