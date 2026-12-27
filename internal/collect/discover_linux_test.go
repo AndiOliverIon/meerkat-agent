@@ -4,12 +4,48 @@ package collect
 
 import (
 	"encoding/binary"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/AndiOliverIon/meerkat-agent/internal/model"
 )
+
+func TestDockerHTTPClientsAreReusedAndBounded(t *testing.T) {
+	if dockerHTTP() != dockerHTTP() {
+		t.Fatal("docker API client is recreated instead of reused")
+	}
+	if dockerExecHTTP() != dockerExecHTTP() {
+		t.Fatal("docker exec client is recreated instead of reused")
+	}
+
+	for name, client := range map[string]*http.Client{
+		"api":  dockerHTTP(),
+		"exec": dockerExecHTTP(),
+	} {
+		transport, ok := client.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("%s client transport = %T, want *http.Transport", name, client.Transport)
+		}
+		if transport.MaxIdleConnsPerHost <= 0 {
+			t.Fatalf("%s client has no per-host idle connection bound", name)
+		}
+		if transport.IdleConnTimeout <= 0 {
+			t.Fatalf("%s client has no idle connection timeout", name)
+		}
+	}
+}
+
+func TestMSSQLMemoryPressureQueryUsesCommittedMemoryComparableToTarget(t *testing.T) {
+	if !strings.Contains(mssqlMemoryPressureQuery, "SELECT committed_kb / 1024.0 FROM sys.dm_os_sys_info") {
+		t.Fatal("SQL memory pressure query does not use committed memory")
+	}
+	if strings.Contains(mssqlMemoryPressureQuery, "physical_memory_in_use_kb / 1024.0") {
+		t.Fatal("SQL memory pressure query compares process RSS with the SQL committed target")
+	}
+}
 
 func TestMSSQLDatabaseNameFromFile(t *testing.T) {
 	tests := map[string]string{
@@ -114,10 +150,10 @@ func TestParseMSSQLInventorySkipsSystemDatabases(t *testing.T) {
 }
 
 func TestParseMSSQLInventoryReadsSQLMetadata(t *testing.T) {
-	got := parseMSSQLInventory([]byte("app|42.5|ONLINE|FULL|2026-06-09T10:01:02.123\n"))
+	got := parseMSSQLInventory([]byte("app|42.5|ONLINE|FULL|2026-06-09T10:01:02.123|\napp_before_release|40.0|ONLINE|FULL|2026-08-31T09:00:00.000|app\n"))
 
-	if len(got) != 1 {
-		t.Fatalf("parseMSSQLInventory len = %d, want 1: %#v", len(got), got)
+	if len(got) != 2 {
+		t.Fatalf("parseMSSQLInventory len = %d, want 2: %#v", len(got), got)
 	}
 	db := got[0]
 	if db.Name != "app" || db.Status != "running" {
@@ -131,6 +167,12 @@ func TestParseMSSQLInventoryReadsSQLMetadata(t *testing.T) {
 	}
 	if db.CreatedAt == nil || db.CreatedAt.UTC().Format("2006-01-02T15:04:05.000Z") != "2026-06-09T10:01:02.123Z" {
 		t.Fatalf("createdAt = %v, want parsed timestamp", db.CreatedAt)
+	}
+	if db.Kind != "database" {
+		t.Fatalf("database kind = %q, want database", db.Kind)
+	}
+	if got[1].Kind != "snapshot" || got[1].SourceDatabase != "app" {
+		t.Fatalf("snapshot database = %#v, want snapshot of app", got[1])
 	}
 }
 
@@ -292,5 +334,33 @@ func TestValidHost(t *testing.T) {
 		if got := validHost(input); got != want {
 			t.Fatalf("validHost(%q) = %v, want %v", input, got, want)
 		}
+	}
+}
+
+func TestMSSQLDatabasesWithContainerSetsContainer(t *testing.T) {
+	got := mssqlDatabasesWithContainer([]model.Database{
+		{Name: "app", Engine: "MSSQL", Status: "running"},
+	}, "sql-a")
+	if got[0].Container != "sql-a" {
+		t.Fatalf("app database = %#v, want container sql-a", got[0])
+	}
+}
+
+func TestScanMSSQLBackupDirListsOnlyRegularBakFiles(t *testing.T) {
+	dir := t.TempDir()
+	backupPath := filepath.Join(dir, "selected.bak")
+	if err := os.WriteFile(backupPath, []byte("backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("ignore"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(backupPath, filepath.Join(dir, "linked.bak")); err != nil {
+		t.Fatal(err)
+	}
+
+	got := scanMSSQLBackupDir(dir, "sql-a")
+	if len(got) != 1 || got[0].Name != "selected.bak" || got[0].Kind != "backup" {
+		t.Fatalf("backup inventory = %#v", got)
 	}
 }

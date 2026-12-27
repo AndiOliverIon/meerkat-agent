@@ -46,6 +46,11 @@ const dockerExecStartTimeout = 8 * time.Second
 const dockerExecOutputLimit = 1 << 20
 const dirSizeCacheTTL = 60 * time.Second
 
+var (
+	dockerAPIHTTPClient  = newDockerHTTPClient(dockerHTTPTimeout)
+	dockerExecHTTPClient = newDockerHTTPClient(dockerExecStartTimeout)
+)
+
 var dirSizeCache = struct {
 	sync.Mutex
 	values map[string]dirSizeCacheEntry
@@ -59,13 +64,20 @@ type dirSizeCacheEntry struct {
 // dockerHTTP returns an http.Client that speaks to the Docker socket. The host
 // part of the URL is irrelevant; the dialer always connects to the socket.
 func dockerHTTP() *http.Client {
-	return dockerHTTPWithTimeout(dockerHTTPTimeout)
+	return dockerAPIHTTPClient
 }
 
-func dockerHTTPWithTimeout(timeout time.Duration) *http.Client {
+func dockerExecHTTP() *http.Client {
+	return dockerExecHTTPClient
+}
+
+func newDockerHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
+			MaxIdleConns:        4,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", dockerSocket)
 			},
@@ -301,9 +313,11 @@ func readDatabases(stateDir string, containers []model.Container) []model.Databa
 	for _, c := range containers {
 		if isMSSQLContainer(c) {
 			fileDBs := readMSSQLFileDatabases(c.Name)
+			backupFiles := readMSSQLBackupFiles(c.Name)
 			if cfg, ok := mssqlConfigs[c.Name]; ok {
 				if dbs, err := readMSSQLContainerDatabases(c.Name, cfg.Username, cfg.Password); err == nil {
 					out = append(out, mergeMSSQLDatabaseInventory(dbs, fileDBs)...)
+					out = append(out, backupFiles...)
 					continue
 				} else {
 					log.Printf("mssql inventory for container %q failed: %v", c.Name, err)
@@ -311,9 +325,11 @@ func readDatabases(stateDir string, containers []model.Container) []model.Databa
 			}
 			if len(fileDBs) > 0 {
 				out = append(out, fileDBs...)
+				out = append(out, backupFiles...)
 				continue
 			}
 			out = append(out, mssqlContainerPlaceholder(c))
+			out = append(out, backupFiles...)
 		}
 	}
 
@@ -501,10 +517,11 @@ func loadMSSQLConfigMap(stateDir string) map[string]agentconfig.MSSQLInventory {
 
 func mssqlContainerPlaceholder(c model.Container) model.Database {
 	return model.Database{
-		Name:   c.Name,
-		Engine: "MSSQL (Docker)",
-		SizeGB: nil,
-		Status: c.State,
+		Name:      c.Name,
+		Engine:    "MSSQL (Docker)",
+		Container: c.Name,
+		SizeGB:    nil,
+		Status:    c.State,
 	}
 }
 
@@ -523,6 +540,23 @@ func readMSSQLFileDatabases(container string) []model.Database {
 }
 
 func mssqlDataDirs(container string) []string {
+	return mssqlMountedDirs(container, func(destination string) bool {
+		return filepath.Clean(destination) == "/var/opt/mssql/data"
+	})
+}
+
+func mssqlBackupDirs(container string) []string {
+	return mssqlMountedDirs(container, func(destination string) bool {
+		switch strings.ToLower(filepath.Base(filepath.Clean(destination))) {
+		case "backup", "backups", "snapshot", "snapshots":
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+func mssqlMountedDirs(container string, accepts func(string) bool) []string {
 	client := dockerHTTP()
 	escapedContainer := url.PathEscape(container)
 	resp, err := client.Get("http://docker/v1.41/containers/" + escapedContainer + "/json")
@@ -546,12 +580,51 @@ func mssqlDataDirs(container string) []string {
 		if m.Source == "" {
 			continue
 		}
-		if filepath.Clean(m.Destination) == "/var/opt/mssql/data" {
+		if accepts(m.Destination) {
 			dirs = append(dirs, m.Source)
 		}
 	}
 	sort.Strings(dirs)
 	return dirs
+}
+
+func readMSSQLBackupFiles(container string) []model.Database {
+	var out []model.Database
+	for _, root := range mssqlBackupDirs(container) {
+		out = append(out, scanMSSQLBackupDir(root, container)...)
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	return out
+}
+
+func scanMSSQLBackupDir(root, container string) []model.Database {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var out []model.Database
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.EqualFold(filepath.Ext(entry.Name()), ".bak") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		size := float64(info.Size()) / 1e9
+		modifiedAt := info.ModTime().UTC()
+		out = append(out, model.Database{
+			Name:      entry.Name(),
+			Engine:    "MSSQL backup",
+			Container: container,
+			Kind:      "backup",
+			SizeGB:    &size,
+			Status:    "stored",
+			CreatedAt: &modifiedAt,
+		})
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	return out
 }
 
 func scanMSSQLDataDir(root string) []model.Database {
@@ -666,7 +739,7 @@ func readMSSQLContainerDatabases(container, username, password string) ([]model.
 		}
 		return nil, err
 	}
-	dbs := parseMSSQLInventory(output)
+	dbs := mssqlDatabasesWithContainer(parseMSSQLInventory(output), container)
 	if len(dbs) == 0 {
 		if fallback, fallbackErr := readMSSQLContainerDatabaseSizes(container, username, password); fallbackErr == nil {
 			log.Printf("mssql metadata inventory for container %q returned no parseable rows, using size-only inventory", container)
@@ -684,11 +757,18 @@ func readMSSQLContainerDatabaseSizes(container, username, password string) ([]mo
 	if err != nil {
 		return nil, err
 	}
-	dbs := parseMSSQLInventory(output)
+	dbs := mssqlDatabasesWithContainer(parseMSSQLInventory(output), container)
 	if len(dbs) == 0 {
 		return nil, errors.New("mssql size inventory returned no databases")
 	}
 	return dbs, nil
+}
+
+func mssqlDatabasesWithContainer(databases []model.Database, container string) []model.Database {
+	for i := range databases {
+		databases[i].Container = container
+	}
+	return databases
 }
 
 func readMSSQLContainerPressure(container, username, password string) (model.SQLServer, error) {
@@ -705,11 +785,11 @@ func readMSSQLContainerPressure(container, username, password string) (model.SQL
 	return pressure, nil
 }
 
-const mssqlMetadataInventoryQuery = `SET NOCOUNT ON; SELECT CONCAT(d.name, '|', CONVERT(varchar(32), CAST(SUM(mf.size) * 8.0 / 1024 / 1024 AS decimal(18,3))), '|', COALESCE(d.state_desc, ''), '|', COALESCE(d.recovery_model_desc, ''), '|', CONVERT(varchar(33), d.create_date, 126)) FROM sys.databases d JOIN sys.master_files mf ON mf.database_id = d.database_id WHERE d.database_id > 4 GROUP BY d.name, d.state_desc, d.recovery_model_desc, d.create_date ORDER BY d.name;`
+const mssqlMetadataInventoryQuery = `SET NOCOUNT ON; SELECT CONCAT(d.name COLLATE DATABASE_DEFAULT, '|', CONVERT(varchar(32), CAST(SUM(mf.size) * 8.0 / 1024 / 1024 AS decimal(18,3))), '|', COALESCE(d.state_desc COLLATE DATABASE_DEFAULT, ''), '|', COALESCE(d.recovery_model_desc COLLATE DATABASE_DEFAULT, ''), '|', CONVERT(varchar(33), d.create_date, 126), '|', COALESCE(source.name COLLATE DATABASE_DEFAULT, '')) FROM sys.databases d JOIN sys.master_files mf ON mf.database_id = d.database_id LEFT JOIN sys.databases source ON source.database_id = d.source_database_id WHERE d.database_id > 4 GROUP BY d.name, d.state_desc, d.recovery_model_desc, d.create_date, source.name ORDER BY d.name;`
 
 const mssqlSizeInventoryQuery = `SET NOCOUNT ON; SELECT DB_NAME(database_id) + '|' + CONVERT(varchar(32), CAST(SUM(size) * 8.0 / 1024 / 1024 AS decimal(18,3))) FROM sys.master_files WHERE database_id > 4 GROUP BY database_id ORDER BY DB_NAME(database_id);`
 
-const mssqlMemoryPressureQuery = `SET NOCOUNT ON; SELECT CONCAT(COALESCE(CONVERT(varchar(128), SERVERPROPERTY('ServerName')), @@SERVERNAME), '|', CONVERT(varchar(32), CAST((SELECT physical_memory_in_use_kb / 1024.0 FROM sys.dm_os_process_memory) AS decimal(18,1))), '|', CONVERT(varchar(32), CAST((SELECT committed_target_kb / 1024.0 FROM sys.dm_os_sys_info) AS decimal(18,1))), '|', CONVERT(varchar(32), CAST((SELECT value_in_use FROM sys.configurations WHERE name = 'max server memory (MB)') AS decimal(18,1))), '|', CONVERT(varchar(1), (SELECT process_physical_memory_low FROM sys.dm_os_process_memory)), '|', CONVERT(varchar(1), (SELECT system_low_memory_signal_state FROM sys.dm_os_sys_memory)), '|', COALESCE(CONVERT(varchar(32), (SELECT TOP 1 cntr_value FROM sys.dm_os_performance_counters WHERE counter_name = 'Page life expectancy' AND object_name LIKE '%Buffer Manager%')), ''));`
+const mssqlMemoryPressureQuery = `SET NOCOUNT ON; SELECT CONCAT(COALESCE(CONVERT(varchar(128), SERVERPROPERTY('ServerName')), @@SERVERNAME), '|', CONVERT(varchar(32), CAST((SELECT committed_kb / 1024.0 FROM sys.dm_os_sys_info) AS decimal(18,1))), '|', CONVERT(varchar(32), CAST((SELECT committed_target_kb / 1024.0 FROM sys.dm_os_sys_info) AS decimal(18,1))), '|', CONVERT(varchar(32), CAST((SELECT value_in_use FROM sys.configurations WHERE name = 'max server memory (MB)') AS decimal(18,1))), '|', CONVERT(varchar(1), (SELECT process_physical_memory_low FROM sys.dm_os_process_memory)), '|', CONVERT(varchar(1), (SELECT system_low_memory_signal_state FROM sys.dm_os_sys_memory)), '|', COALESCE(CONVERT(varchar(32), (SELECT TOP 1 cntr_value FROM sys.dm_os_performance_counters WHERE counter_name = 'Page life expectancy' AND object_name LIKE '%Buffer Manager%')), ''));`
 
 func mssqlSQLCmdShell(username string, query string) string {
 	return fmt.Sprintf(`SQLCMD="$(command -v sqlcmd || command -v /opt/mssql-tools18/bin/sqlcmd || command -v /opt/mssql-tools/bin/sqlcmd)" && "$SQLCMD" -S localhost -U %s -C -b -l 5 -h -1 -W -w 65535 -Q %s`,
@@ -824,7 +904,7 @@ func parseMSSQLInventory(output []byte) []model.Database {
 			continue
 		}
 		parts := strings.Split(line, "|")
-		if len(parts) != 2 && len(parts) != 5 {
+		if len(parts) != 2 && len(parts) != 5 && len(parts) != 6 {
 			continue
 		}
 		name := strings.TrimSpace(parts[0])
@@ -846,6 +926,17 @@ func parseMSSQLInventory(output []byte) []model.Database {
 			db.State = strptr(strings.TrimSpace(parts[2]))
 			db.RecoveryModel = strptr(strings.TrimSpace(parts[3]))
 			db.CreatedAt = parseMSSQLDate(strings.TrimSpace(parts[4]))
+		}
+		if len(parts) == 6 {
+			db.State = strptr(strings.TrimSpace(parts[2]))
+			db.RecoveryModel = strptr(strings.TrimSpace(parts[3]))
+			db.CreatedAt = parseMSSQLDate(strings.TrimSpace(parts[4]))
+			db.SourceDatabase = strings.TrimSpace(parts[5])
+			if db.SourceDatabase != "" {
+				db.Kind = "snapshot"
+			} else {
+				db.Kind = "database"
+			}
 		}
 		out = append(out, db)
 	}
@@ -914,8 +1005,7 @@ func dockerExec(container string, cmd []string, env []string) ([]byte, error) {
 	}
 
 	startPayload := []byte(`{"Detach":false,"Tty":false}`)
-	startClient := dockerHTTPWithTimeout(dockerExecStartTimeout)
-	startResp, err := startClient.Post("http://docker/v1.41/exec/"+created.ID+"/start", "application/json", bytes.NewReader(startPayload))
+	startResp, err := dockerExecHTTP().Post("http://docker/v1.41/exec/"+created.ID+"/start", "application/json", bytes.NewReader(startPayload))
 	if err != nil {
 		return nil, err
 	}

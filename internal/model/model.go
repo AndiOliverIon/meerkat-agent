@@ -77,13 +77,16 @@ type Container struct {
 
 // Database is a discovered database instance/file.
 type Database struct {
-	Name          string     `json:"name"`
-	Engine        string     `json:"engine"`
-	SizeGB        *float64   `json:"sizeGB"` // null if not obtained (e.g. no read access)
-	Status        string     `json:"status"` // detected | unavailable | running | stopped
-	State         *string    `json:"state,omitempty"`
-	RecoveryModel *string    `json:"recoveryModel,omitempty"`
-	CreatedAt     *time.Time `json:"createdAt,omitempty"`
+	Name           string     `json:"name"`
+	Engine         string     `json:"engine"`
+	Container      string     `json:"container,omitempty"`
+	Kind           string     `json:"kind,omitempty"` // database | snapshot | backup
+	SourceDatabase string     `json:"sourceDatabase,omitempty"`
+	SizeGB         *float64   `json:"sizeGB"` // null if not obtained (e.g. no read access)
+	Status         string     `json:"status"` // detected | unavailable | running | stopped
+	State          *string    `json:"state,omitempty"`
+	RecoveryModel  *string    `json:"recoveryModel,omitempty"`
+	CreatedAt      *time.Time `json:"createdAt,omitempty"`
 }
 
 // SQLServer reports SQL Server instance-level pressure signals.
