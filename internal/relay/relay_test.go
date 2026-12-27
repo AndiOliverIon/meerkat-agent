@@ -175,7 +175,6 @@ func TestRunnerBootstrapsAndPersistsRelayRefreshCredential(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"relayToken":            "renewed-relay-token",
 				"relayTokenExpiresAt":   tokenExpiresAt,
-				"refreshToken":          "refresh-token",
 				"refreshTokenExpiresAt": refreshExpiresAt,
 			})
 		case "/v1/agent/settings":
@@ -226,7 +225,7 @@ func TestRunnerBootstrapsAndPersistsRelayRefreshCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.RelayToken != "renewed-relay-token" || cfg.RelayRefreshToken != "refresh-token" {
+	if cfg.RelayToken != "renewed-relay-token" || cfg.RelayRefreshToken == "" || cfg.RelayNextRefreshToken != "" {
 		t.Fatalf("persisted relay config = %+v", cfg)
 	}
 }
@@ -249,7 +248,6 @@ func TestRunnerRotatesRefreshCredentialBeforeAccessExpiry(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"relayToken":            "rotated-relay-token",
 				"relayTokenExpiresAt":   time.Now().UTC().Add(30 * 24 * time.Hour),
-				"refreshToken":          "rotated-refresh-token",
 				"refreshTokenExpiresAt": time.Now().UTC().Add(180 * 24 * time.Hour),
 			})
 		case "/v1/agent/settings":
@@ -329,7 +327,6 @@ func TestRunnerRecoversUnexpectedTokenRejectionWithRefreshCredential(t *testing.
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"relayToken":            "recovered-token",
 				"relayTokenExpiresAt":   time.Now().UTC().Add(30 * 24 * time.Hour),
-				"refreshToken":          "recovered-refresh-token",
 				"refreshTokenExpiresAt": time.Now().UTC().Add(180 * 24 * time.Hour),
 			})
 		case "/v1/agent/settings":

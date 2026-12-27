@@ -59,7 +59,9 @@ type RelayConfig struct {
 	RelayTokenExpiresAt        *time.Time `json:"relayTokenExpiresAt,omitempty"`
 	RelayRefreshToken          string     `json:"relayRefreshToken,omitempty"`
 	RelayRefreshTokenExpiresAt *time.Time `json:"relayRefreshTokenExpiresAt,omitempty"`
-	UpdatedAt                  time.Time  `json:"updatedAt"`
+	// Saved before it is sent, and kept until the backend confirms it.
+	RelayNextRefreshToken string    `json:"relayNextRefreshToken,omitempty"`
+	UpdatedAt             time.Time `json:"updatedAt"`
 }
 
 func MSSQLInventoryPath(dir string) string {
@@ -128,6 +130,7 @@ func (cfg *RelayConfig) trim() {
 	cfg.UserProfileID = strings.TrimSpace(cfg.UserProfileID)
 	cfg.RelayToken = strings.TrimSpace(cfg.RelayToken)
 	cfg.RelayRefreshToken = strings.TrimSpace(cfg.RelayRefreshToken)
+	cfg.RelayNextRefreshToken = strings.TrimSpace(cfg.RelayNextRefreshToken)
 }
 
 func LoadMSSQLInventories(dir string) ([]MSSQLInventory, error) {

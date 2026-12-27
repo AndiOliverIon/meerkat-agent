@@ -68,6 +68,7 @@ type Runner struct {
 	RelayTokenExpiresAt        *time.Time
 	RelayRefreshToken          string
 	RelayRefreshTokenExpiresAt *time.Time
+	RelayNextRefreshToken      string
 	Fingerprint                string
 	AgentVersion               string
 	ConfigDir                  string
@@ -75,6 +76,8 @@ type Runner struct {
 	Client                     *http.Client
 	Logger                     *log.Logger
 	Now                        func() time.Time
+	// Sleep waits, and reports false when ctx ended first. Tests replace it.
+	Sleep func(ctx context.Context, delay time.Duration) bool
 }
 
 func (r Runner) Run(ctx context.Context) error {
@@ -104,15 +107,31 @@ func (r Runner) Run(ctx context.Context) error {
 		logger = log.Default()
 	}
 
+	sleep := r.Sleep
+	if sleep == nil {
+		sleep = sleepContext
+	}
+
 	settings := DefaultSettings()
 	pushesSinceSettings := settings.SettingsRefreshEvery
 	pushFailureBackoff := time.Duration(0)
 	nextRenewalAttempt := time.Time{}
 	renewalFailureBackoff := time.Duration(0)
+	var renewalRefused error
+	rejectionBackoff := time.Duration(0)
 	pendingCredentialSave := false
 	recoverRejectedToken := func(currentTime time.Time) (bool, error) {
 		if strings.TrimSpace(r.RelayRefreshToken) == "" {
 			return false, ErrRelayReenrollmentRequired
+		}
+		// Until an upload is accepted again, the first renewal is immediate and
+		// every further one waits longer.
+		if rejectionBackoff > 0 {
+			logger.Printf("meerkat-agent relay: renewed token was rejected too; renewing again in %s", rejectionBackoff)
+			if !sleep(ctx, rejectionBackoff) {
+				return false, ctx.Err()
+			}
+			currentTime = now()
 		}
 		if err := r.renewCredentials(ctx, client, currentTime); err != nil {
 			if errors.Is(err, ErrRelayReenrollmentRequired) {
@@ -123,6 +142,8 @@ func (r Runner) Run(ctx context.Context) error {
 			logger.Printf("meerkat-agent relay renewal after token rejection: %v; retrying at %s", err, nextRenewalAttempt.UTC().Format(time.RFC3339))
 			return false, nil
 		}
+		rejectionBackoff = nextRelayRenewRetry(rejectionBackoff)
+		renewalRefused = nil
 		nextRenewalAttempt = time.Time{}
 		renewalFailureBackoff = 0
 		if err := r.persistRelayConfig(); err != nil {
@@ -143,14 +164,17 @@ func (r Runner) Run(ctx context.Context) error {
 		}
 		if r.shouldRenew(currentTime) && (nextRenewalAttempt.IsZero() || !currentTime.Before(nextRenewalAttempt)) {
 			if err := r.renewCredentials(ctx, client, currentTime); err != nil {
-				if errors.Is(err, ErrRelayReenrollmentRequired) {
-					logger.Printf("meerkat-agent relay renewal: %v", err)
-					return err
-				}
+				// A refusal is final only once the current token has expired too.
+				renewalRefused = nil
 				renewalFailureBackoff = nextRelayRenewRetry(renewalFailureBackoff)
+				if errors.Is(err, ErrRelayReenrollmentRequired) {
+					renewalRefused = err
+					renewalFailureBackoff = relayRenewMaxRetry
+				}
 				nextRenewalAttempt = currentTime.Add(renewalFailureBackoff)
 				logger.Printf("meerkat-agent relay renewal: %v; retrying at %s", err, nextRenewalAttempt.UTC().Format(time.RFC3339))
 			} else {
+				renewalRefused = nil
 				nextRenewalAttempt = time.Time{}
 				renewalFailureBackoff = 0
 				if err := r.persistRelayConfig(); err != nil {
@@ -162,13 +186,17 @@ func (r Runner) Run(ctx context.Context) error {
 			}
 		}
 		if err := r.requireValidRelayToken(currentTime); err != nil {
+			if renewalRefused != nil {
+				logger.Printf("meerkat-agent relay renewal: access token expired and renewal was refused: %v", renewalRefused)
+				return renewalRefused
+			}
 			if strings.TrimSpace(r.RelayRefreshToken) != "" && !nextRenewalAttempt.IsZero() {
 				delay := nextRenewalAttempt.Sub(currentTime)
 				if delay <= 0 || delay > maxPushFailureBackoff {
 					delay = maxPushFailureBackoff
 				}
 				logger.Printf("meerkat-agent relay renewal: access token expired; retrying renewal in %s", delay)
-				if !sleepContext(ctx, delay) {
+				if !sleep(ctx, delay) {
 					return nil
 				}
 				continue
@@ -179,13 +207,16 @@ func (r Runner) Run(ctx context.Context) error {
 			if remote, err := r.fetchSettings(ctx, client); err != nil {
 				if errors.Is(err, ErrRelayReenrollmentRequired) {
 					if renewed, renewErr := recoverRejectedToken(currentTime); renewErr != nil {
+						if ctx.Err() != nil {
+							return nil
+						}
 						logger.Printf("meerkat-agent relay settings: token rejected and renewal failed: %v", renewErr)
 						return renewErr
 					} else if renewed {
 						logger.Print("meerkat-agent relay settings: recovered rejected token through refresh")
 						continue
 					} else {
-						if !sleepContext(ctx, renewalFailureBackoff) {
+						if !sleep(ctx, renewalFailureBackoff) {
 							return nil
 						}
 						continue
@@ -202,13 +233,16 @@ func (r Runner) Run(ctx context.Context) error {
 		if err := r.pushSnapshot(ctx, client, collector); err != nil {
 			if errors.Is(err, ErrRelayReenrollmentRequired) {
 				if renewed, renewErr := recoverRejectedToken(currentTime); renewErr != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
 					logger.Printf("meerkat-agent relay push: token rejected and renewal failed: %v", renewErr)
 					return renewErr
 				} else if renewed {
 					logger.Print("meerkat-agent relay push: recovered rejected token through refresh")
 					continue
 				} else {
-					if !sleepContext(ctx, renewalFailureBackoff) {
+					if !sleep(ctx, renewalFailureBackoff) {
 						return nil
 					}
 					continue
@@ -219,17 +253,18 @@ func (r Runner) Run(ctx context.Context) error {
 			delay, pushFailureBackoff = nextPushDelay(settings.SnapshotPushInterval, pushFailureBackoff, true)
 			logger.Printf("meerkat-agent relay push: retrying in %s", delay)
 			pushesSinceSettings++
-			if !sleepContext(ctx, delay) {
+			if !sleep(ctx, delay) {
 				return nil
 			}
 			continue
 		} else {
 			_, pushFailureBackoff = nextPushDelay(settings.SnapshotPushInterval, pushFailureBackoff, false)
+			rejectionBackoff = 0
 			logger.Print("meerkat-agent relay push: uploaded latest snapshot")
 		}
 		pushesSinceSettings++
 
-		if !sleepContext(ctx, settings.SnapshotPushInterval) {
+		if !sleep(ctx, settings.SnapshotPushInterval) {
 			return nil
 		}
 	}

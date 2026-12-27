@@ -3,6 +3,8 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +25,6 @@ const (
 type refreshResponse struct {
 	RelayToken            string    `json:"relayToken"`
 	RelayTokenExpiresAt   time.Time `json:"relayTokenExpiresAt"`
-	RefreshToken          string    `json:"refreshToken"`
 	RefreshTokenExpiresAt time.Time `json:"refreshTokenExpiresAt"`
 }
 
@@ -58,6 +59,23 @@ func (r *Runner) canRotate(now time.Time) error {
 	return nil
 }
 
+// prepareNextRefreshToken creates the next refresh token and saves it before it
+// is sent. However often a response is lost, the same request can then be
+// repeated, even after a restart.
+func (r *Runner) prepareNextRefreshToken() error {
+	if strings.TrimSpace(r.RelayNextRefreshToken) == "" {
+		var random [32]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return err
+		}
+		r.RelayNextRefreshToken = base64.RawURLEncoding.EncodeToString(random[:])
+	}
+	if err := r.persistRelayConfig(); err != nil {
+		return fmt.Errorf("saving the next refresh credential: %w", err)
+	}
+	return nil
+}
+
 func (r *Runner) renewCredentials(ctx context.Context, client *http.Client, now time.Time) error {
 	var endpointPath string
 	var authorization string
@@ -69,26 +87,36 @@ func (r *Runner) renewCredentials(ctx context.Context, client *http.Client, now 
 		if err := r.requireValidRelayToken(now); err != nil {
 			return err
 		}
+		if err := r.prepareNextRefreshToken(); err != nil {
+			return err
+		}
 		endpointPath = "/v1/agent/relay-refresh/bootstrap"
 		authorization = "Bearer " + strings.TrimSpace(r.RelayToken)
 		requestBody = struct {
 			Fingerprint  string `json:"fingerprint"`
+			RefreshToken string `json:"refreshToken"`
 			AgentVersion string `json:"agentVersion,omitempty"`
 		}{
 			Fingerprint:  strings.TrimSpace(r.Fingerprint),
+			RefreshToken: r.RelayNextRefreshToken,
 			AgentVersion: strings.TrimSpace(r.AgentVersion),
 		}
 	} else {
 		if err := r.canRotate(now); err != nil {
 			return err
 		}
+		if err := r.prepareNextRefreshToken(); err != nil {
+			return err
+		}
 		endpointPath = "/v1/agent/relay-refresh"
 		requestBody = struct {
-			RefreshToken string `json:"refreshToken"`
-			AgentVersion string `json:"agentVersion,omitempty"`
+			RefreshToken     string `json:"refreshToken"`
+			NextRefreshToken string `json:"nextRefreshToken"`
+			AgentVersion     string `json:"agentVersion,omitempty"`
 		}{
-			RefreshToken: strings.TrimSpace(r.RelayRefreshToken),
-			AgentVersion: strings.TrimSpace(r.AgentVersion),
+			RefreshToken:     strings.TrimSpace(r.RelayRefreshToken),
+			NextRefreshToken: r.RelayNextRefreshToken,
+			AgentVersion:     strings.TrimSpace(r.AgentVersion),
 		}
 	}
 	body, err := json.Marshal(requestBody)
@@ -126,14 +154,14 @@ func (r *Runner) renewCredentials(ctx context.Context, client *http.Client, now 
 		return err
 	}
 	payload.RelayToken = strings.TrimSpace(payload.RelayToken)
-	payload.RefreshToken = strings.TrimSpace(payload.RefreshToken)
-	if payload.RelayToken == "" || payload.RefreshToken == "" ||
+	if payload.RelayToken == "" ||
 		payload.RelayTokenExpiresAt.IsZero() || payload.RefreshTokenExpiresAt.IsZero() {
 		return errors.New("relay refresh response is incomplete")
 	}
 	r.RelayToken = payload.RelayToken
 	r.RelayTokenExpiresAt = &payload.RelayTokenExpiresAt
-	r.RelayRefreshToken = payload.RefreshToken
+	r.RelayRefreshToken = r.RelayNextRefreshToken
+	r.RelayNextRefreshToken = ""
 	r.RelayRefreshTokenExpiresAt = &payload.RefreshTokenExpiresAt
 	return nil
 }
@@ -150,5 +178,6 @@ func (r Runner) persistRelayConfig() error {
 		RelayTokenExpiresAt:        r.RelayTokenExpiresAt,
 		RelayRefreshToken:          r.RelayRefreshToken,
 		RelayRefreshTokenExpiresAt: r.RelayRefreshTokenExpiresAt,
+		RelayNextRefreshToken:      r.RelayNextRefreshToken,
 	})
 }

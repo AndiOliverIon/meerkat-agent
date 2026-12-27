@@ -97,6 +97,7 @@ func main() {
 			RelayTokenExpiresAt:        cfg.RelayTokenExpiresAt,
 			RelayRefreshToken:          cfg.RelayRefreshToken,
 			RelayRefreshTokenExpiresAt: cfg.RelayRefreshTokenExpiresAt,
+			RelayNextRefreshToken:      cfg.RelayNextRefreshToken,
 			Fingerprint:                fingerprint,
 			AgentVersion:               collect.Version,
 			ConfigDir:                  *dir,
@@ -297,6 +298,9 @@ func relayConfigForDisplay(cfg agentconfig.RelayConfig) agentconfig.RelayConfig 
 	}
 	if strings.TrimSpace(cfg.RelayRefreshToken) != "" {
 		cfg.RelayRefreshToken = "redacted"
+	}
+	if strings.TrimSpace(cfg.RelayNextRefreshToken) != "" {
+		cfg.RelayNextRefreshToken = "redacted"
 	}
 	return cfg
 }
