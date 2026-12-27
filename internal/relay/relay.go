@@ -61,15 +61,20 @@ func SettingsFromMap(values map[string]string, fallback Settings) Settings {
 }
 
 type Runner struct {
-	BackendURL          string
-	ServerID            string
-	UserProfileID       string
-	RelayToken          string
-	RelayTokenExpiresAt *time.Time
-	Collector           *collect.Collector
-	Client              *http.Client
-	Logger              *log.Logger
-	Now                 func() time.Time
+	BackendURL                 string
+	ServerID                   string
+	UserProfileID              string
+	RelayToken                 string
+	RelayTokenExpiresAt        *time.Time
+	RelayRefreshToken          string
+	RelayRefreshTokenExpiresAt *time.Time
+	Fingerprint                string
+	AgentVersion               string
+	ConfigDir                  string
+	Collector                  *collect.Collector
+	Client                     *http.Client
+	Logger                     *log.Logger
+	Now                        func() time.Time
 }
 
 func (r Runner) Run(ctx context.Context) error {
@@ -102,15 +107,89 @@ func (r Runner) Run(ctx context.Context) error {
 	settings := DefaultSettings()
 	pushesSinceSettings := settings.SettingsRefreshEvery
 	pushFailureBackoff := time.Duration(0)
+	nextRenewalAttempt := time.Time{}
+	renewalFailureBackoff := time.Duration(0)
+	pendingCredentialSave := false
+	recoverRejectedToken := func(currentTime time.Time) (bool, error) {
+		if strings.TrimSpace(r.RelayRefreshToken) == "" {
+			return false, ErrRelayReenrollmentRequired
+		}
+		if err := r.renewCredentials(ctx, client, currentTime); err != nil {
+			if errors.Is(err, ErrRelayReenrollmentRequired) {
+				return false, err
+			}
+			renewalFailureBackoff = nextRelayRenewRetry(renewalFailureBackoff)
+			nextRenewalAttempt = currentTime.Add(renewalFailureBackoff)
+			logger.Printf("meerkat-agent relay renewal after token rejection: %v; retrying at %s", err, nextRenewalAttempt.UTC().Format(time.RFC3339))
+			return false, nil
+		}
+		nextRenewalAttempt = time.Time{}
+		renewalFailureBackoff = 0
+		if err := r.persistRelayConfig(); err != nil {
+			pendingCredentialSave = true
+			logger.Printf("meerkat-agent relay renewal: saving credentials: %v", err)
+		}
+		return true, nil
+	}
 	for {
-		if err := r.requireValidRelayToken(now()); err != nil {
+		currentTime := now()
+		if pendingCredentialSave {
+			if err := r.persistRelayConfig(); err != nil {
+				logger.Printf("meerkat-agent relay renewal: saving credentials: %v", err)
+			} else {
+				pendingCredentialSave = false
+				logger.Print("meerkat-agent relay renewal: saved refreshed credentials")
+			}
+		}
+		if r.shouldRenew(currentTime) && (nextRenewalAttempt.IsZero() || !currentTime.Before(nextRenewalAttempt)) {
+			if err := r.renewCredentials(ctx, client, currentTime); err != nil {
+				if errors.Is(err, ErrRelayReenrollmentRequired) {
+					logger.Printf("meerkat-agent relay renewal: %v", err)
+					return err
+				}
+				renewalFailureBackoff = nextRelayRenewRetry(renewalFailureBackoff)
+				nextRenewalAttempt = currentTime.Add(renewalFailureBackoff)
+				logger.Printf("meerkat-agent relay renewal: %v; retrying at %s", err, nextRenewalAttempt.UTC().Format(time.RFC3339))
+			} else {
+				nextRenewalAttempt = time.Time{}
+				renewalFailureBackoff = 0
+				if err := r.persistRelayConfig(); err != nil {
+					pendingCredentialSave = true
+					logger.Printf("meerkat-agent relay renewal: saving credentials: %v", err)
+				} else {
+					logger.Printf("meerkat-agent relay renewal: credentials valid until %s", r.RelayTokenExpiresAt.UTC().Format(time.RFC3339))
+				}
+			}
+		}
+		if err := r.requireValidRelayToken(currentTime); err != nil {
+			if strings.TrimSpace(r.RelayRefreshToken) != "" && !nextRenewalAttempt.IsZero() {
+				delay := nextRenewalAttempt.Sub(currentTime)
+				if delay <= 0 || delay > maxPushFailureBackoff {
+					delay = maxPushFailureBackoff
+				}
+				logger.Printf("meerkat-agent relay renewal: access token expired; retrying renewal in %s", delay)
+				if !sleepContext(ctx, delay) {
+					return nil
+				}
+				continue
+			}
 			return err
 		}
 		if pushesSinceSettings >= settings.SettingsRefreshEvery {
 			if remote, err := r.fetchSettings(ctx, client); err != nil {
 				if errors.Is(err, ErrRelayReenrollmentRequired) {
-					logger.Printf("meerkat-agent relay settings: relay token expired or rejected; re-enroll required")
-					return err
+					if renewed, renewErr := recoverRejectedToken(currentTime); renewErr != nil {
+						logger.Printf("meerkat-agent relay settings: token rejected and renewal failed: %v", renewErr)
+						return renewErr
+					} else if renewed {
+						logger.Print("meerkat-agent relay settings: recovered rejected token through refresh")
+						continue
+					} else {
+						if !sleepContext(ctx, renewalFailureBackoff) {
+							return nil
+						}
+						continue
+					}
 				}
 				logger.Printf("meerkat-agent relay settings: %v", err)
 			} else {
@@ -122,8 +201,18 @@ func (r Runner) Run(ctx context.Context) error {
 
 		if err := r.pushSnapshot(ctx, client, collector); err != nil {
 			if errors.Is(err, ErrRelayReenrollmentRequired) {
-				logger.Printf("meerkat-agent relay push: relay token expired or rejected; re-enroll required")
-				return err
+				if renewed, renewErr := recoverRejectedToken(currentTime); renewErr != nil {
+					logger.Printf("meerkat-agent relay push: token rejected and renewal failed: %v", renewErr)
+					return renewErr
+				} else if renewed {
+					logger.Print("meerkat-agent relay push: recovered rejected token through refresh")
+					continue
+				} else {
+					if !sleepContext(ctx, renewalFailureBackoff) {
+						return nil
+					}
+					continue
+				}
 			}
 			logger.Printf("meerkat-agent relay push: %v", err)
 			var delay time.Duration

@@ -86,15 +86,21 @@ func main() {
 		if relayToken := relayTokenFromEnv(); relayToken != "" {
 			cfg.RelayToken = relayToken
 		}
+		fingerprint, _ := identity.Fingerprint(*dir)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		runner := relay.Runner{
-			BackendURL:          cfg.BackendURL,
-			ServerID:            cfg.ServerID,
-			UserProfileID:       cfg.UserProfileID,
-			RelayToken:          cfg.RelayToken,
-			RelayTokenExpiresAt: cfg.RelayTokenExpiresAt,
-			Collector:           collect.New(*dir),
+			BackendURL:                 cfg.BackendURL,
+			ServerID:                   cfg.ServerID,
+			UserProfileID:              cfg.UserProfileID,
+			RelayToken:                 cfg.RelayToken,
+			RelayTokenExpiresAt:        cfg.RelayTokenExpiresAt,
+			RelayRefreshToken:          cfg.RelayRefreshToken,
+			RelayRefreshTokenExpiresAt: cfg.RelayRefreshTokenExpiresAt,
+			Fingerprint:                fingerprint,
+			AgentVersion:               collect.Version,
+			ConfigDir:                  *dir,
+			Collector:                  collect.New(*dir),
 		}
 		if err := runner.Run(ctx); err != nil {
 			fatal("relay:", err)
@@ -288,6 +294,9 @@ func relayConfigCommand(args []string) {
 func relayConfigForDisplay(cfg agentconfig.RelayConfig) agentconfig.RelayConfig {
 	if strings.TrimSpace(cfg.RelayToken) != "" {
 		cfg.RelayToken = "redacted"
+	}
+	if strings.TrimSpace(cfg.RelayRefreshToken) != "" {
+		cfg.RelayRefreshToken = "redacted"
 	}
 	return cfg
 }

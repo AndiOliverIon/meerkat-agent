@@ -93,10 +93,11 @@ func TestRelayConfigRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 
 	cfg := RelayConfig{
-		BackendURL:    " http://127.0.0.1:5281 ",
-		ServerID:      " server-1 ",
-		UserProfileID: " profile-1 ",
-		RelayToken:    " relay-token ",
+		BackendURL:        " http://127.0.0.1:5281 ",
+		ServerID:          " server-1 ",
+		UserProfileID:     " profile-1 ",
+		RelayToken:        " relay-token ",
+		RelayRefreshToken: " refresh-token ",
 	}
 	if err := SaveRelayConfig(dir, cfg); err != nil {
 		t.Fatal(err)
@@ -106,7 +107,7 @@ func TestRelayConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.BackendURL != "http://127.0.0.1:5281" || got.ServerID != "server-1" || got.UserProfileID != "profile-1" || got.RelayToken != "relay-token" {
+	if got.BackendURL != "http://127.0.0.1:5281" || got.ServerID != "server-1" || got.UserProfileID != "profile-1" || got.RelayToken != "relay-token" || got.RelayRefreshToken != "refresh-token" {
 		t.Fatalf("relay config = %#v", got)
 	}
 	if got.UpdatedAt.IsZero() {

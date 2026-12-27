@@ -52,12 +52,14 @@ type MSSQLInventorySummary struct {
 }
 
 type RelayConfig struct {
-	BackendURL          string     `json:"backendUrl"`
-	ServerID            string     `json:"serverId"`
-	UserProfileID       string     `json:"userProfileId"`
-	RelayToken          string     `json:"relayToken"`
-	RelayTokenExpiresAt *time.Time `json:"relayTokenExpiresAt,omitempty"`
-	UpdatedAt           time.Time  `json:"updatedAt"`
+	BackendURL                 string     `json:"backendUrl"`
+	ServerID                   string     `json:"serverId"`
+	UserProfileID              string     `json:"userProfileId"`
+	RelayToken                 string     `json:"relayToken"`
+	RelayTokenExpiresAt        *time.Time `json:"relayTokenExpiresAt,omitempty"`
+	RelayRefreshToken          string     `json:"relayRefreshToken,omitempty"`
+	RelayRefreshTokenExpiresAt *time.Time `json:"relayRefreshTokenExpiresAt,omitempty"`
+	UpdatedAt                  time.Time  `json:"updatedAt"`
 }
 
 func MSSQLInventoryPath(dir string) string {
@@ -125,6 +127,7 @@ func (cfg *RelayConfig) trim() {
 	cfg.ServerID = strings.TrimSpace(cfg.ServerID)
 	cfg.UserProfileID = strings.TrimSpace(cfg.UserProfileID)
 	cfg.RelayToken = strings.TrimSpace(cfg.RelayToken)
+	cfg.RelayRefreshToken = strings.TrimSpace(cfg.RelayRefreshToken)
 }
 
 func LoadMSSQLInventories(dir string) ([]MSSQLInventory, error) {

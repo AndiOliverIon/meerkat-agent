@@ -128,6 +128,8 @@ meerkat-agent serve --addr :8765
 | `DELETE /v1/config/mssql/{container}` | bearer token | removes stored MSSQL inventory credentials |
 
 `/v1/status` is served over HTTPS with the agent's self-signed certificate.
+The agent only reads: it lists databases, snapshots and backup files, and has no
+way to delete them.
 
 ### Relay enrollment
 
@@ -171,6 +173,14 @@ The package installs `meerkat-agent-relay.service` separately from
 mode on port `8765`, while the relay service continuously pushes snapshots.
 The relay service starts only when `/var/lib/meerkat-agent/relay.json` exists
 and uses `Restart=always` so systemd brings it back after failures.
+
+Relay access tokens last 30 days by default. Current agents automatically
+bootstrap a rotating refresh credential, renew access seven days before expiry,
+and persist both replacements atomically in `relay.json`. The refresh credential
+has a 180-day sliding inactivity window: a normally running station renews
+without operator action, while a station offline for 180 days must be enrolled
+again from the app. Existing installations bootstrap this flow from their
+current still-valid relay token after upgrading.
 
 For development or one-off tests, relay values can be passed as flags instead
 of saving config. Pass the relay token through `MEERKAT_RELAY_TOKEN` so it does

@@ -8,9 +8,10 @@ import (
 
 func TestRelayConfigForDisplayRedactsToken(t *testing.T) {
 	cfg := relayConfigForDisplay(agentconfig.RelayConfig{
-		BackendURL: "https://api.example.com",
-		ServerID:   "server-1",
-		RelayToken: "secret-relay-token",
+		BackendURL:        "https://api.example.com",
+		ServerID:          "server-1",
+		RelayToken:        "secret-relay-token",
+		RelayRefreshToken: "secret-refresh-token",
 	})
 
 	if cfg.RelayToken == "secret-relay-token" {
@@ -18,6 +19,9 @@ func TestRelayConfigForDisplayRedactsToken(t *testing.T) {
 	}
 	if cfg.RelayToken != "redacted" {
 		t.Fatalf("RelayToken = %q, want redacted", cfg.RelayToken)
+	}
+	if cfg.RelayRefreshToken != "redacted" {
+		t.Fatalf("RelayRefreshToken = %q, want redacted", cfg.RelayRefreshToken)
 	}
 	if cfg.BackendURL != "https://api.example.com" || cfg.ServerID != "server-1" {
 		t.Fatalf("non-secret fields changed: %+v", cfg)
